@@ -1,0 +1,801 @@
+name: $(date:yyyyMMdd)$(rev:.r)
+variables:
+- name: packagePathMafaW10
+  value: '$(Build.SourcesDirectory)\Applications\WebApplications\MafaW10\packages.config'
+- name: nugetLocalPath
+  value: 'C:\Program Files (x86)\NuGet\Nuget.exe'
+- name: packagePathIntegrador
+  value: '$(Build.SourcesDirectory)\Mareigua\Fanaia\Clientes\Empleador\Integrador\Empleador.Integrador\packages.config'
+- name: nugetConfigPath
+  value: '$(Build.SourcesDirectory)\Nuget\nuget.config'
+- name: FORTIFY_DISABLE_MSBUILD_PLUGIN
+  value: 'true'
+- name: FPR_UTILITY
+  value: 'C:\Fortify\Fortify_SCA_and_Apps_20.2.0\bin\FPRUtility.bat'
+- name: FortifyBuildId
+  value: 'MafaW10_FORTIFY_MAIN'
+stages:
+- stage: __default
+  jobs:
+  - job: Job_1
+    timeoutInMinutes: 0
+    displayName: Agent job 1
+    workspace:
+      clean: all
+    steps:
+    - task: 6d15af64-176c-496d-b583-fd2ae21d4df4@1
+      inputs:
+        repository: self
+        clean: true
+    - task: PowerShell@2
+      displayName: 'Definir FortifyBuildId segun tipo de ejecucion'
+      inputs:
+        targetType: 'inline'
+        script: |
+          if ("$(Build.Reason)" -eq "PullRequest") {
+            $id = "MafaW10_FORTIFY_PR_$(System.PullRequest.PullRequestId)"
+          } else {
+            $id = "MafaW10_FORTIFY_MAIN"
+          }
+          Write-Host "FortifyBuildId: $id"
+          Write-Host "##vso[task.setvariable variable=FortifyBuildId]$id"
+    - task: PowerShell@2
+      displayName: 'Preparar staging (limpiar)'
+      inputs:
+        targetType: 'inline'
+        script: |
+          $stg = "$(Build.ArtifactStagingDirectory)"
+          if (Test-Path $stg) {
+            Get-ChildItem $stg -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          New-Item -ItemType Directory -Path $stg -Force | Out-Null
+    - task: PowerShell@2
+      displayName: 'Obtener archivos modificados del PR'
+      condition: eq(variables['Build.Reason'], 'PullRequest')
+      inputs:
+        targetType: 'inline'
+        script: |
+          $prId       = "$(System.PullRequest.PullRequestId)"
+          $org        = "$(System.TeamFoundationCollectionUri)"
+          $project    = "$(System.TeamProject)"
+          $repoId     = "$(Build.Repository.ID)"
+          $token      = "$(System.AccessToken)"
+          $stg        = "$(Build.ArtifactStagingDirectory)"
+
+          # Construir URL de la API de iteraciones del PR
+          $baseUrl = "$org$project/_apis/git/repositories/$repoId/pullRequests/$prId/iterations"
+          $headers = @{ Authorization = "Bearer $token" }
+
+          Write-Host "Consultando iteraciones del PR $prId..."
+          $iterResp = Invoke-RestMethod -Uri "$baseUrl`?api-version=7.1" -Headers $headers -Method Get
+
+          if (-not $iterResp -or $iterResp.count -eq 0) {
+            Write-Error "No se encontraron iteraciones para el PR $prId"
+            exit 1
+          }
+
+          # Tomar la ultima iteracion (la mas reciente)
+          $lastIterId = ($iterResp.value | Sort-Object id | Select-Object -Last 1).id
+          Write-Host "Ultima iteracion: $lastIterId"
+
+          # Obtener los cambios de esa iteracion
+          $changesUrl = "$baseUrl/$lastIterId/changes?api-version=7.1"
+          $changesResp = Invoke-RestMethod -Uri $changesUrl -Headers $headers -Method Get
+
+          if (-not $changesResp -or $changesResp.changeEntries.Count -eq 0) {
+            Write-Warning "No se encontraron archivos modificados en la iteracion $lastIterId"
+            $changedFiles = @()
+          } else {
+            # Extraer solo el path de cada archivo cambiado (sin slash inicial)
+            $changedFiles = $changesResp.changeEntries `
+              | Where-Object { $_.item.isFolder -ne $true } `
+              | ForEach-Object { $_.item.path.TrimStart('/') }
+          }
+
+          Write-Host "Archivos modificados en el PR ($($changedFiles.Count) total):"
+          $changedFiles | ForEach-Object { Write-Host "  $_" }
+
+          # Guardar como JSON para que el Gate lo consuma
+          $outPath = Join-Path $stg "pr_changed_files.json"
+          $changedFiles | ConvertTo-Json -Depth 2 | Set-Content -Path $outPath -Encoding UTF8
+
+          Write-Host "Lista guardada en: $outPath"
+    - task: NuGetAuthenticate@1
+      displayName: 'NuGet Authenticate'
+      inputs:
+        nuGetServiceConnections: 'Feed_Transversales_Auditoria'
+    - task: NuGetCommand@2
+      displayName: 'Restore Nugets Sln13'
+      inputs:
+        command: 'restore'
+        restoreSolution: '$(Build.SourcesDirectory)/Soluciones/2013/mafasln13/mafasln13.sln'
+        feedsToUse: 'config'
+        nugetConfigPath: '$(build.sourcesdirectory)/Nuget/nuget.config'
+    - task: CmdLine@1
+      displayName: 'Update nuget release'
+      enabled: false
+      inputs:
+        filename: '$(nugetLocalPath)'
+        arguments: 'update $(packagePathMafaW10) mafasln13.sln -DependencyVersion Ignore -NonInteractive -ConfigFile $(nugetConfigPath) -RepositoryPath "packages" -FileConflictAction Overwrite'
+        workingFolder: '$(build.sourcesdirectory)/Soluciones/2013/mafasln13'
+    - task: CmdLine@1
+      displayName: 'Update nuget prerelease'
+      enabled: false
+      inputs:
+        filename: '$(nugetLocalPath)'
+        arguments: 'update $(packagePathMafaW10) mafasln13.sln -DependencyVersion Ignore -NonInteractive -ConfigFile $(nugetConfigPath) -RepositoryPath "packages" -source $(FeedPreRelease) -prerelease -FileConflictAction Overwrite'
+        workingFolder: '$(build.sourcesdirectory)/Soluciones/2013/mafasln13'
+    - task: CmdLine@1
+      displayName: 'Update nuget release Integrador'
+      enabled: false
+      inputs:
+        filename: $(nugetLocalPath)
+        arguments: update $(packagePathIntegrador) mafasln13.sln -DependencyVersion Ignore -NonInteractive -ConfigFile $(nugetConfigPath) -RepositoryPath "packages" -FileConflictAction Overwrite
+        workingFolder: $(build.sourcesdirectory)/Soluciones/2013/mafasln13
+    - task: CmdLine@1
+      displayName: 'Update nuget prerelease Integrador'
+      enabled: false
+      inputs:
+        filename: $(nugetLocalPath)
+        arguments: update $(packagePathIntegrador) mafasln13.sln -DependencyVersion Ignore -NonInteractive -ConfigFile $(nugetConfigPath) -RepositoryPath "packages" -source $(FeedPreRelease) -prerelease -FileConflictAction Overwrite
+        workingFolder: $(build.sourcesdirectory)/Soluciones/2013/mafasln13
+    - task: DownloadBuildArtifacts@0
+      displayName: 'Descargar baseline Fortify desde main'
+      condition: eq(variables['Build.Reason'], 'PullRequest')
+      inputs:
+        buildType: 'specific'
+        project: '$(System.TeamProject)'
+        pipeline: '$(System.DefinitionId)'
+        buildVersionToDownload: 'latestFromBranch'
+        branchName: 'refs/heads/main'
+        downloadType: 'single'
+        artifactName: 'Fortify-Results'
+        downloadPath: '$(Pipeline.Workspace)\fortify-baseline'
+    - task: PowerShell@2
+      displayName: 'Validar existencia baseline Fortify'
+      condition: eq(variables['Build.Reason'], 'PullRequest')
+      inputs:
+        targetType: 'inline'
+        script: |
+          $baselineRoot = "$(Pipeline.Workspace)\fortify-baseline"
+          Write-Host "Validando baseline en: $baselineRoot"
+
+          $baseline = Get-ChildItem $baselineRoot -Recurse -File -Filter "*_FORTIFY_MAIN.fpr" -ErrorAction SilentlyContinue | Select-Object -First 1
+
+          if (-not $baseline) {
+            Write-Error "No existe baseline Fortify (_FORTIFY_MAIN.fpr). Ejecuta primero un build en MAIN."
+            exit 1
+          }
+
+          Write-Host "Baseline encontrado:"
+          Write-Host $baseline.FullName
+    - task: PowerShell@2
+      displayName: 'Agregar MSBuild al PATH'
+      inputs:
+        targetType: 'inline'
+        script: |
+          Write-Host "Agregando ruta de MSBuild al PATH del pipeline..."
+          Write-Host "##vso[task.prependpath]C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin"
+    - task: fortifyvsts.hpe-security-fortify-vsts.build-task-fortify-sca.FortifySCA@7
+      displayName: 'Fortify SCA – Scan optimizado'
+      inputs:
+        fortifyProjects: '$(Build.SourcesDirectory)/Soluciones/2013/mafasln13/mafasln13.sln'
+        fortifyBuildId: '$(FortifyBuildId)'
+        scaVerbose: true
+        scaDebug: true
+        buildAnalyzerParams: >
+          -exclude **/bin/** -exclude **/obj/** -exclude **/packages/** -exclude **/*.designer.cs -exclude **/*.generated.cs -exclude $(Build.SourcesDirectory)/Soluciones/2013/mafasln13/MafaW10.Test
+        customFortifyRulepacks: 'C:\Fortify\Fortify_SCA_and_Apps_20.2.0\Core\config\rulesAEL2024'
+      env:
+        SCA_VM_OPTS: $(SCA_VM_OPTS)
+    - task: PowerShell@2
+      displayName: 'Listar archivos analizados por Fortify'
+      inputs:
+        targetType: 'inline'
+        script: |
+          $sca = Join-Path "$(Build.ArtifactStagingDirectory)" "sca_artifacts"
+          New-Item -ItemType Directory -Path $sca -Force | Out-Null
+
+          & "C:\Fortify\Fortify_SCA_and_Apps_20.2.0\bin\sourceanalyzer.exe" `
+            -b "$(FortifyBuildId)" `
+            -show-files `
+            > "$sca\$(FortifyBuildId)_files_analyzed.txt"
+
+          Write-Host "Archivos analizados por Fortify:"
+          Get-Content "$sca\$(FortifyBuildId)_files_analyzed.txt"
+    - task: PowerShell@2
+      displayName: 'Limpiar logs de Fortify'
+      inputs:
+        targetType: 'inline'
+        script: |
+          Write-Host "Eliminando logs grandes de Fortify..."
+          Get-ChildItem "$(Build.ArtifactStagingDirectory)" -Recurse -Filter "*_FortifySupportLog.log" -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host "  Eliminando: $($_.Name) ($([math]::Round($_.Length / 1MB, 2)) MB)"
+            Remove-Item $_.FullName -Force
+          }
+          Write-Host "✅ Limpieza completada"
+    - task: PowerShell@2
+      displayName: 'Generar reporte PDF Fortify'
+      inputs:
+        targetType: 'inline'
+        script: |
+          $buildId = "$(FortifyBuildId)"
+          $stg = "$(Build.ArtifactStagingDirectory)"
+          $sca = Join-Path $stg "sca_artifacts"
+
+          $fpr = Join-Path $sca "$buildId.fpr"
+          $pdf = Join-Path $stg "$buildId.pdf"
+
+          if (-not (Test-Path $fpr)) {
+            Write-Error "No existe el FPR"
+            exit 1
+          }
+
+          BIRTReportGenerator `
+            -template "Developer Workbook" `
+            -source "$fpr" `
+            -output "$pdf" `
+            -format PDF `
+            --IncludeDescOfKeyTerminology `
+            --IncludeAboutFortify
+
+          Write-Host "PDF generado"
+    - task: PowerShell@2
+      displayName: 'Gate Fortify – Bloquear vulnerabilidades nuevas'
+      inputs:
+        targetType: 'inline'
+        script: |
+          $ErrorActionPreference = 'Stop'
+
+          $buildReason  = "$(Build.Reason)"
+          $prId         = "$(System.PullRequest.PullRequestId)"
+          $prRoot       = "$(Build.ArtifactStagingDirectory)\sca_artifacts"
+          $baselineRoot = "$(Pipeline.Workspace)\fortify-baseline"
+          $fprUtility   = "$(FPR_UTILITY)"
+          $stg          = "$(Build.ArtifactStagingDirectory)"
+          $hayInyeccion = $false
+
+          if ($buildReason -ne "PullRequest") {
+            Write-Host "No es PR, no se evalua gate de inyeccion."
+            exit 0
+          }
+
+          Write-Host "PR ID: $prId"
+          Write-Host "FPRs PR en: $prRoot"
+          Write-Host "Baseline en: $baselineRoot"
+          Write-Host "FPRUtility: $fprUtility"
+
+          # ------------------------------------------------------------
+          # FUNCIONES AUXILIARES
+          # ------------------------------------------------------------
+
+          function Get-ColumnValue {
+            param(
+              [Parameter(Mandatory = $true)][object]$Row,
+              [Parameter(Mandatory = $true)][string[]]$Aliases
+            )
+
+            if ($null -eq $Row) {
+              return $null
+            }
+
+            foreach ($alias in $Aliases) {
+              $prop = $Row.PSObject.Properties | Where-Object { $_.Name -ieq $alias } | Select-Object -First 1
+              if ($prop) {
+                return $prop.Value
+              }
+            }
+
+            return $null
+          }
+
+          function Normalize-RepoPath {
+            param(
+              [AllowNull()][AllowEmptyString()][string]$PathValue
+            )
+
+            if ([string]::IsNullOrWhiteSpace($PathValue)) {
+              return $null
+            }
+
+            $normalized = $PathValue.Trim()
+            $normalized = $normalized.Trim([char]0xFEFF)
+            $normalized = $normalized.Replace('\', '/')
+            $normalized = $normalized -replace ':\d+$', ''
+            $normalized = $normalized.TrimStart('/')
+            $normalized = $normalized.ToLowerInvariant()
+
+            return $normalized
+          }
+
+          function Read-FortifyCsv {
+            param(
+              [Parameter(Mandatory = $true)][string]$CsvPath
+            )
+
+            if (-not (Test-Path $CsvPath)) {
+              throw "No existe el CSV de Fortify: $CsvPath"
+            }
+
+            $content = Get-Content -Path $CsvPath -Encoding UTF8
+
+            if ($null -eq $content -or $content.Count -eq 0) {
+              return @()
+            }
+
+            $tempCsvPath = Join-Path $env:TEMP ("fortify_{0}.csv" -f [System.Guid]::NewGuid().ToString("N"))
+
+            try {
+              if ($content[0] -eq "sep=,") {
+                $content | Select-Object -Skip 1 | Set-Content -Path $tempCsvPath -Encoding UTF8
+              }
+              else {
+                $content | Set-Content -Path $tempCsvPath -Encoding UTF8
+              }
+
+              if (-not (Test-Path $tempCsvPath)) {
+                return @()
+              }
+
+              return @(Import-Csv -Path $tempCsvPath -ErrorAction Stop)
+            }
+            finally {
+              Remove-Item $tempCsvPath -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          function ConvertTo-FortifyIssueObjects {
+            param(
+              [Parameter(Mandatory = $true)][object[]]$Rows
+            )
+
+            $result = New-Object System.Collections.ArrayList
+
+            foreach ($row in $Rows) {
+              $iid      = Get-ColumnValue -Row $row -Aliases @('IID','iid','InstanceID','instanceid')
+              $category = Get-ColumnValue -Row $row -Aliases @('Category','category')
+              $analyzer = Get-ColumnValue -Row $row -Aliases @('Analyzer','analyzer')
+              $status   = Get-ColumnValue -Row $row -Aliases @('Status','status')
+              $pathRaw  = Get-ColumnValue -Row $row -Aliases @('Path','path','Sink Filename','sink_filename','sink_filename:line_num','Source Location','Primary Location')
+
+              $pathNorm = Normalize-RepoPath -PathValue $pathRaw
+
+              [void]$result.Add([PSCustomObject]@{
+                IID            = if ($null -ne $iid) { $iid.ToString().Trim() } else { $null }
+                Category       = if ($null -ne $category) { $category.ToString().Trim() } else { $null }
+                Analyzer       = if ($null -ne $analyzer) { $analyzer.ToString().Trim() } else { $null }
+                Status         = if ($null -ne $status) { $status.ToString().Trim() } else { $null }
+                Path           = if ($null -ne $pathRaw) { $pathRaw.ToString().Trim() } else { $null }
+                PathNormalized = $pathNorm
+              })
+            }
+
+            return @($result)
+          }
+
+          function Filter-IssuesByChangedFiles {
+            param(
+              [Parameter(Mandatory = $true)][object[]]$Issues,
+              [Parameter(Mandatory = $true)][string[]]$ChangedFilesNormalized
+            )
+
+            if ($null -eq $Issues -or $Issues.Count -eq 0) {
+              return @()
+            }
+
+            if ($null -eq $ChangedFilesNormalized -or $ChangedFilesNormalized.Count -eq 0) {
+              return @()
+            }
+
+            $result = New-Object System.Collections.ArrayList
+
+            foreach ($issue in $Issues) {
+              if ([string]::IsNullOrWhiteSpace($issue.PathNormalized)) {
+                continue
+              }
+
+              $match = $false
+              foreach ($prPath in $ChangedFilesNormalized) {
+                if ([string]::IsNullOrWhiteSpace($prPath)) {
+                  continue
+                }
+
+                if ($issue.PathNormalized.EndsWith($prPath)) {
+                  $match = $true
+                  break
+                }
+              }
+
+              if ($match) {
+                [void]$result.Add($issue)
+              }
+            }
+
+            return @($result)
+          }
+
+          function Export-IssuesCsv {
+            param(
+              [Parameter(Mandatory = $true)][object[]]$Issues,
+              [Parameter(Mandatory = $true)][string]$Path
+            )
+
+            if (Test-Path $Path) {
+              Remove-Item $Path -Force -ErrorAction SilentlyContinue
+            }
+
+            $Issues |
+              Select-Object IID, Category, Analyzer, Status, Path, PathNormalized |
+              Export-Csv -Path $Path -NoTypeInformation -Encoding UTF8
+          }
+
+          function Write-EmptyIssuesCsv {
+            param(
+              [Parameter(Mandatory = $true)][string]$Path
+            )
+
+            if (Test-Path $Path) {
+              Remove-Item $Path -Force -ErrorAction SilentlyContinue
+            }
+
+            "IID,Category,Analyzer,Status,Path,PathNormalized" |
+              Set-Content -Path $Path -Encoding UTF8
+          }
+
+          function Get-CategoryCounts {
+            param(
+              [Parameter(Mandatory = $true)][object[]]$Issues
+            )
+
+            $counts = @{}
+
+            foreach ($issue in $Issues) {
+              $category = if ([string]::IsNullOrWhiteSpace($issue.Category)) {
+                "<SIN_CATEGORY>"
+              } else {
+                $issue.Category.ToString().Trim()
+              }
+
+              if ($counts.ContainsKey($category)) {
+                $counts[$category] = [int]$counts[$category] + 1
+              }
+              else {
+                $counts[$category] = 1
+              }
+            }
+
+            return $counts
+          }
+
+          # ------------------------------------------------------------
+          # GUARDIAS BASICAS
+          # ------------------------------------------------------------
+
+          if ([string]::IsNullOrWhiteSpace($prId)) {
+            Write-Error "No existe PullRequestId en el contexto de ejecucion."
+            exit 1
+          }
+
+          if (-not (Test-Path $fprUtility)) {
+            Write-Error "No existe FPRUtility en: $fprUtility"
+            exit 1
+          }
+
+          if (-not (Test-Path $prRoot)) {
+            Write-Error "No existe carpeta de salida SCA: $prRoot"
+            exit 1
+          }
+
+          if (-not (Test-Path $baselineRoot)) {
+            Write-Error "No existe carpeta de baseline descargado: $baselineRoot"
+            exit 1
+          }
+
+          # ------------------------------------------------------------
+          # CARGAR ARCHIVOS MODIFICADOS DEL PR
+          # ------------------------------------------------------------
+
+          $changedFilesPath = Join-Path $stg "pr_changed_files.json"
+          if (-not (Test-Path $changedFilesPath)) {
+            Write-Error "No existe pr_changed_files.json. El task de obtencion de archivos modificados fallo."
+            exit 1
+          }
+
+          $jsonContent = Get-Content $changedFilesPath -Raw
+          $parsed = $jsonContent | ConvertFrom-Json
+
+          if ($parsed -is [System.Object[]]) {
+            $changedFiles = $parsed
+          }
+          elseif ($parsed -eq $null) {
+            $changedFiles = @()
+          }
+          else {
+            $changedFiles = @($parsed)
+          }
+
+          $changedFiles = @($changedFiles | ForEach-Object { $_.ToString() })
+
+          $changedFilesNorm = @(
+            $changedFiles |
+            ForEach-Object { Normalize-RepoPath -PathValue $_ } |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            Sort-Object -Unique
+          )
+
+          Write-Host "Archivos modificados en el PR ($($changedFilesNorm.Count) archivos normalizados):"
+          $changedFilesNorm | ForEach-Object { Write-Host "  $_" }
+
+          if ($changedFilesNorm.Count -eq 0) {
+            Write-Host "No hay archivos modificados para validar. Gate aprobado."
+            exit 0
+          }
+
+          # ------------------------------------------------------------
+          # LOCALIZAR FPRs DEL PR
+          # ------------------------------------------------------------
+
+          $fprsPr = @(Get-ChildItem $prRoot -Recurse -File -Filter "*_FORTIFY_PR_$prId.fpr" -ErrorAction SilentlyContinue)
+
+          if ($fprsPr.Count -eq 0) {
+            $expectedFpr = Join-Path $prRoot "$(FortifyBuildId).fpr"
+            if (Test-Path $expectedFpr) {
+              $fprsPr = @((Get-Item $expectedFpr))
+            }
+          }
+
+          if ($fprsPr.Count -eq 0) {
+            Write-Error "No se encontraron FPRs del PR. No se puede validar inyeccion."
+            exit 1
+          }
+
+          # ------------------------------------------------------------
+          # EVALUAR CADA COMPONENTE
+          # ------------------------------------------------------------
+
+          foreach ($fprPr in $fprsPr) {
+
+            if ($fprPr.Name -notmatch "^(.*)_FORTIFY_PR_\d+\.fpr$") {
+              Write-Error "Nombre de FPR PR invalido: $($fprPr.Name). Se esperaba <componente>_FORTIFY_PR_<id>.fpr"
+              exit 1
+            }
+
+            $componente = $Matches[1]
+
+            Write-Host "--------------------------------------------"
+            Write-Host "Evaluando componente: $componente"
+
+            $baselineMatch = Get-ChildItem $baselineRoot -Recurse -File -Filter "${componente}_FORTIFY_MAIN.fpr" -ErrorAction SilentlyContinue | Select-Object -First 1
+
+            if (-not $baselineMatch) {
+              Write-Error "No existe baseline para $componente. Sin baseline no se permite PR."
+              exit 1
+            }
+
+            $baselineFpr = $baselineMatch.FullName
+            Write-Host "Baseline encontrado: $baselineFpr"
+            Write-Host "FPR PR evaluado: $($fprPr.FullName)"
+
+            # --------------------------------------------------------
+            # VALIDACION 1: MERGE + BUSQUEDA DE [issue age]:new
+            # --------------------------------------------------------
+
+            $mergedFpr = Join-Path $prRoot ("{0}_MERGED_PR_{1}.fpr" -f $componente, $prId)
+            if (Test-Path $mergedFpr) {
+              Remove-Item $mergedFpr -Force -ErrorAction SilentlyContinue
+            }
+
+            & $fprUtility -merge -project $fprPr.FullName -source $baselineFpr -f $mergedFpr
+
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "FPRUtility fallo al hacer merge para $componente (exit code: $LASTEXITCODE)."
+              exit 1
+            }
+
+            if (-not (Test-Path $mergedFpr)) {
+              Write-Error "No se genero el FPR merged para $componente."
+              exit 1
+            }
+
+            $newIssuesCsv = Join-Path $prRoot ("{0}_NEW_ISSUES_PR_{1}.csv" -f $componente, $prId)
+            if (Test-Path $newIssuesCsv) {
+              Remove-Item $newIssuesCsv -Force -ErrorAction SilentlyContinue
+            }
+
+            & $fprUtility -information -listIssues -search -query "[issue age]:new" -project $mergedFpr -f $newIssuesCsv -outputFormat CSV
+
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "FPRUtility fallo listando nuevas issues para $componente (exit code: $LASTEXITCODE)."
+              exit 1
+            }
+
+            if (-not (Test-Path $newIssuesCsv)) {
+              Write-Error "No se genero el CSV de nuevas issues para $componente."
+              exit 1
+            }
+
+            $rawNewIssuesRows = @(Read-FortifyCsv -CsvPath $newIssuesCsv)
+            $allNewIssues = @(ConvertTo-FortifyIssueObjects -Rows $rawNewIssuesRows)
+
+            Write-Host "Issues nuevas brutas detectadas por merge: $($allNewIssues.Count)"
+
+            if ($allNewIssues.Count -eq 0) {
+              Write-Host "Sin inyeccion nueva en ${componente} (cero issues nuevas segun merge)."
+
+              $outCsvFinal = Join-Path $prRoot ("{0}_issues.csv" -f $componente)
+              Write-EmptyIssuesCsv -Path $outCsvFinal
+
+              Remove-Item $newIssuesCsv -Force -ErrorAction SilentlyContinue
+              Remove-Item $mergedFpr -Force -ErrorAction SilentlyContinue
+
+              continue
+            }
+
+            # --------------------------------------------------------
+            # VALIDACION 2: SOLO ARCHIVOS MODIFICADOS POR EL PR
+            # --------------------------------------------------------
+
+            $newIssuesInChangedFiles = @(Filter-IssuesByChangedFiles -Issues $allNewIssues -ChangedFilesNormalized $changedFilesNorm)
+
+            Write-Host "Issues nuevas en archivos modificados segun merge: $($newIssuesInChangedFiles.Count)"
+
+            if ($newIssuesInChangedFiles.Count -eq 0) {
+              Write-Host "Sin inyeccion real en ${componente}: las issues nuevas no estan en archivos modificados por el PR."
+
+              $outCsvFinal = Join-Path $prRoot ("{0}_issues.csv" -f $componente)
+              Write-EmptyIssuesCsv -Path $outCsvFinal
+
+              Remove-Item $newIssuesCsv -Force -ErrorAction SilentlyContinue
+              Remove-Item $mergedFpr -Force -ErrorAction SilentlyContinue
+
+              continue
+            }
+
+            # --------------------------------------------------------
+            # OBTENER ISSUES COMPLETAS DE BASELINE Y PR
+            # SOLO PARA COMPARAR CONTEOS POR CATEGORIA
+            # --------------------------------------------------------
+
+            $baselineAllIssuesCsv = Join-Path $prRoot ("{0}_BASELINE_ALL_ISSUES.csv" -f $componente)
+            $prAllIssuesCsv       = Join-Path $prRoot ("{0}_PR_ALL_ISSUES.csv" -f $componente)
+
+            if (Test-Path $baselineAllIssuesCsv) { Remove-Item $baselineAllIssuesCsv -Force -ErrorAction SilentlyContinue }
+            if (Test-Path $prAllIssuesCsv)       { Remove-Item $prAllIssuesCsv -Force -ErrorAction SilentlyContinue }
+
+            & $fprUtility -information -listIssues -project $baselineFpr -f $baselineAllIssuesCsv -outputFormat CSV
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "FPRUtility fallo listando issues del baseline para $componente (exit code: $LASTEXITCODE)."
+              exit 1
+            }
+
+            & $fprUtility -information -listIssues -project $fprPr.FullName -f $prAllIssuesCsv -outputFormat CSV
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "FPRUtility fallo listando issues del PR para $componente (exit code: $LASTEXITCODE)."
+              exit 1
+            }
+
+            if (-not (Test-Path $baselineAllIssuesCsv)) {
+              Write-Error "No se genero el CSV de issues del baseline para $componente."
+              exit 1
+            }
+
+            if (-not (Test-Path $prAllIssuesCsv)) {
+              Write-Error "No se genero el CSV de issues del PR para $componente."
+              exit 1
+            }
+
+            $baselineAllRows   = @(Read-FortifyCsv -CsvPath $baselineAllIssuesCsv)
+            $prAllRows         = @(Read-FortifyCsv -CsvPath $prAllIssuesCsv)
+
+            $baselineAllIssues = @(ConvertTo-FortifyIssueObjects -Rows $baselineAllRows)
+            $prAllIssues       = @(ConvertTo-FortifyIssueObjects -Rows $prAllRows)
+
+            $baselineIssuesInChangedFiles = @(Filter-IssuesByChangedFiles -Issues $baselineAllIssues -ChangedFilesNormalized $changedFilesNorm)
+            $prIssuesInChangedFiles       = @(Filter-IssuesByChangedFiles -Issues $prAllIssues -ChangedFilesNormalized $changedFilesNorm)
+
+            Write-Host "Issues baseline en archivos modificados: $($baselineIssuesInChangedFiles.Count)"
+            Write-Host "Issues PR en archivos modificados: $($prIssuesInChangedFiles.Count)"
+
+            # --------------------------------------------------------
+            # VALIDACION 3: SUMA DE ISSUES POR VULNERABILIDAD
+            # Si en el PR una categoria tiene mas issues que en baseline,
+            # se considera inyeccion.
+            # --------------------------------------------------------
+
+            $baselineCategoryCounts = Get-CategoryCounts -Issues $baselineIssuesInChangedFiles
+            $prCategoryCounts       = Get-CategoryCounts -Issues $prIssuesInChangedFiles
+
+            $realInjectedIssues = New-Object System.Collections.ArrayList
+
+            foreach ($category in $prCategoryCounts.Keys) {
+              $prCount = [int]$prCategoryCounts[$category]
+              $baselineCount = 0
+
+              if ($baselineCategoryCounts.ContainsKey($category)) {
+                $baselineCount = [int]$baselineCategoryCounts[$category]
+              }
+
+              Write-Host "Categoria: $category | Baseline: $baselineCount | PR: $prCount"
+
+              if ($prCount -gt $baselineCount) {
+                $delta = $prCount - $baselineCount
+                Write-Host "  -> Incremento detectado en categoria '$category': +$delta"
+
+                $issuesDeCategoria = @(
+                  $newIssuesInChangedFiles |
+                  Where-Object {
+                    $issueCategory = if ([string]::IsNullOrWhiteSpace($_.Category)) { "<SIN_CATEGORY>" } else { $_.Category.ToString().Trim() }
+                    $issueCategory -eq $category
+                  }
+                )
+
+                foreach ($issue in $issuesDeCategoria) {
+                  [void]$realInjectedIssues.Add($issue)
+                }
+              }
+            }
+
+            $realInjectedIssues = @($realInjectedIssues | Sort-Object Category, Path, IID -Unique)
+
+            Write-Host "Issues nuevas reales por delta de conteo por categoria: $($realInjectedIssues.Count)"
+
+            # --------------------------------------------------------
+            # SALIDA FINAL: SOLO CSV DEFINITIVO DEL COMPONENTE
+            # --------------------------------------------------------
+
+            $outCsvFinal = Join-Path $prRoot ("{0}_issues.csv" -f $componente)
+
+            if ($realInjectedIssues.Count -gt 0) {
+              Export-IssuesCsv -Issues $realInjectedIssues -Path $outCsvFinal
+              Write-Host "CSV final de issues reales guardado en: $outCsvFinal"
+
+              Write-Host ""
+              Write-Host "=== Vulnerabilidades nuevas reales detectadas en ${componente} ==="
+              foreach ($issue in $realInjectedIssues) {
+                Write-Host "  [$($issue.Category)] @ $($issue.Path)"
+              }
+              Write-Host ""
+
+              $hayInyeccion = $true
+            }
+            else {
+              Write-EmptyIssuesCsv -Path $outCsvFinal
+              Write-Host "CSV final vacio guardado en: $outCsvFinal"
+              Write-Host "Sin inyeccion real en ${componente}: el conteo por categoria en el PR no supera al baseline."
+            }
+
+            # --------------------------------------------------------
+            # LIMPIEZA DE CSV AUXILIARES INTERNOS
+            # --------------------------------------------------------
+
+            Remove-Item $newIssuesCsv -Force -ErrorAction SilentlyContinue
+            Remove-Item $baselineAllIssuesCsv -Force -ErrorAction SilentlyContinue
+            Remove-Item $prAllIssuesCsv -Force -ErrorAction SilentlyContinue
+            Remove-Item $mergedFpr -Force -ErrorAction SilentlyContinue
+          }
+
+          if ($hayInyeccion) {
+            Write-Error "Gate Fortify FALLIDO: se detecto inyeccion de vulnerabilidades nuevas en archivos modificados del PR."
+            exit 1
+          }
+
+          Write-Host "Gate Fortify aprobado: cero inyeccion detectada en archivos del PR."
+    - task: PowerShell@2
+      displayName: 'PR Cleanup – eliminar FPRs antes de publicar'
+      condition: eq(variables['Build.Reason'], 'PullRequest')
+      inputs:
+        targetType: 'inline'
+        script: |
+          $stg = "$(Build.ArtifactStagingDirectory)"
+          Write-Host "PR detectado → eliminando FPRs para no publicar basura"
+          Get-ChildItem $stg -Recurse -File -Filter "*.fpr" -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host "Eliminando $($_.FullName)"
+            Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+          }
+    - task: PublishBuildArtifacts@1
+      displayName: 'Publicar resultados Fortify'
+      condition: always()
+      inputs:
+        PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+        ArtifactName: 'Fortify-Results'
+
